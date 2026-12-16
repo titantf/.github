@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions and help
+    url: https://titan.tf/discord
+    about: Ask on the titan.tf Discord.
+  - name: Report a security problem
+    url: https://github.com/titantf/.github/blob/main/SECURITY.md
+    about: Report it privately, not in a public issue.

@@ -1,0 +1,26 @@
+name: Task
+description: Planned work that is neither a bug nor a feature, such as upkeep, docs or tests.
+labels:
+  - type:chore
+type: Task
+body:
+  - type: textarea
+    id: work
+    attributes:
+      label: What needs doing
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why
+    validations:
+      required: true
+  - type: textarea
+    id: done
+    attributes:
+      label: Done when
+      description: What someone can check once it is finished.
+      placeholder: '- [ ] ...'
+    validations:
+      required: true
