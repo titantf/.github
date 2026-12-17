@@ -1,0 +1,390 @@
+# Build and release a titan SourceMod plugin repo (titantf/titan#60). Each plugin repo calls it
+# from .github/workflows/build.yml:
+#
+#   on: { push: { branches: [main] }, pull_request: {}, workflow_dispatch: { inputs: { promote: ... } } }
+#   permissions: { contents: read }
+#   jobs:
+#     plugin:
+#       uses: titantf/.github/.github/workflows/sourcemod-plugin.yml@<40-hex commit of this repo> # main
+#       permissions: { contents: write, id-token: write, attestations: write }
+#       with: { version: "1.0", promote: "${{ inputs.promote }}" }
+#
+# build    read-only token, no secret. Compiles every plugin with the pinned SourceMod below
+#          (warnings are errors), copies configs, translations, gamedata and cfg into a tf/
+#          tree, then writes a zip of the tree, manifest.json (path, size and sha256 of every
+#          file in it, and of the zip) and the release notes (commits since the previous release).
+# attest   pushes and manual runs on the default branch only. Runs no repo code and cannot write to
+#          the repo. Signs manifest.json (GitHub build provenance): the servers check that it comes
+#          from this workflow file, that repo and its default branch (manifest.sigstore.json).
+# publish  after attest. Runs no repo code. Creates the release <tag-prefix><version>.<run number>
+#          with every .smx, the zip, manifest.json and manifest.sigstore.json, then copies that
+#          manifest.json to the release plugins-stable: the stable channel that
+#          game/server/plugin-pull.py of titantf/titan reads. A re-run of a published run, or a run
+#          older than the stable one, leaves the channel alone; so does the repository variable
+#          PLUGINS_STABLE_HOLD=true (releases are still made).
+# promote  a manual run with `promote: <tag>` points plugins-stable at that release (rollback:
+#          set PLUGINS_STABLE_HOLD first, or the next push moves the channel again).
+#
+# Every job is skipped (no runner, no minutes) unless the repo is public, owned by titantf and
+# not a fork. GitHub-hosted runners only, never a self-hosted one.
+name: SourceMod plugin
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Version prefix; the run number is appended (1.0 -> 1.0.<run>)
+        type: string
+        required: true
+      tag-prefix:
+        description: Release tag prefix (titan uses plugins-v next to its desktop-v releases)
+        type: string
+        default: v
+      scripting:
+        description: Directory of the plugin sources
+        type: string
+        default: scripting
+      plugins:
+        description: Space-separated .sp files in the scripting directory (default every *.sp there)
+        type: string
+        default: ""
+      includes:
+        description: Space-separated include directories from the repo root (default <scripting>/include when it exists)
+        type: string
+        default: ""
+      copy:
+        description: Space-separated <repo dir>:<tf/ dir> pairs copied into the release tree when the repo dir exists
+        type: string
+        default: >-
+          configs:addons/sourcemod/configs translations:addons/sourcemod/translations
+          gamedata:addons/sourcemod/gamedata cfg:cfg
+      build:
+        description: Command that replaces the compile step (writes .smx into $DIST/addons/sourcemod/plugins)
+        type: string
+        default: ""
+      package:
+        description: Command run after the copy; may add to $DIST or put extra release files in $EXTRA
+        type: string
+        default: ""
+      sourcemod:
+        description: Fetch the pinned SourceMod compiler ($SPCOMP, $SM_INCLUDE)
+        type: boolean
+        default: true
+      zip:
+        description: File name of the zip of the release tree (default <repo name in lower case>.zip)
+        type: string
+        default: ""
+      latest:
+        description: Mark each release as the repo's GitHub latest release
+        type: boolean
+        default: true
+      promote:
+        description: Release tag to make the stable channel; nothing is built
+        type: string
+        default: ""
+
+permissions: {}
+
+env:
+  # Keep in step with titantf/titan game/vendor/lock.json (artifact `compiler`).
+  SM_VERSION: 1.12.0-git7265
+  SM_FILE: sourcemod-1.12.0-git7265-linux.tar.gz
+  SM_SHA256: 10e91e2baf0417eb8ee1d2a378f2fc7e4375741fb823773f89f80ce85b277e49
+  SM_URL: https://sm.alliedmods.net/smdrop/1.12/sourcemod-1.12.0-git7265-linux.tar.gz
+  STABLE_TAG: plugins-stable
+
+jobs:
+  build:
+    if: >-
+      inputs.promote == '' && github.repository_owner == 'titantf' && github.event.repository.visibility == 'public' && !github.event.repository.fork
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Version
+        id: version
+        env:
+          PREFIX: ${{ inputs.tag-prefix }}
+          BASE: ${{ inputs.version }}
+        run: |
+          version="$BASE.$GITHUB_RUN_NUMBER"
+          [[ $version =~ ^[0-9]+(\.[0-9]+)+$ && $PREFIX =~ ^[a-z][a-z0-9-]*$ ]] \
+            || { echo "::error::bad version '$version' or tag prefix '$PREFIX'"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/dist/addons/sourcemod/plugins" "$RUNNER_TEMP/extra" "$RUNNER_TEMP/out"
+          {
+            echo "VERSION=$version"
+            echo "TAG=$PREFIX$version"
+            echo "DIST=$RUNNER_TEMP/dist"
+            echo "EXTRA=$RUNNER_TEMP/extra"
+          } >> "$GITHUB_ENV"
+          echo "tag=$PREFIX$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: inputs.sourcemod
+        with:
+          path: ~/.cache/sourcemod
+          key: sourcemod-${{ env.SM_SHA256 }}
+      - name: SourceMod compiler (pinned, checksummed)
+        if: inputs.sourcemod
+        run: |
+          archive=~/.cache/sourcemod/$SM_FILE
+          mkdir -p ~/.cache/sourcemod "$RUNNER_TEMP/sm"
+          [ -f "$archive" ] || curl -fsSL --retry 3 -o "$archive" "$SM_URL"
+          echo "$SM_SHA256  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP/sm" addons/sourcemod/scripting
+          echo "SPCOMP=$RUNNER_TEMP/sm/addons/sourcemod/scripting/spcomp64" >> "$GITHUB_ENV"
+          echo "SM_INCLUDE=$RUNNER_TEMP/sm/addons/sourcemod/scripting/include" >> "$GITHUB_ENV"
+      - name: Compile (warnings are errors)
+        if: inputs.build == ''
+        env:
+          SCRIPTING: ${{ inputs.scripting }}
+          PLUGINS: ${{ inputs.plugins }}
+          INCLUDES: ${{ inputs.includes }}
+        run: |
+          gen=$RUNNER_TEMP/gen
+          mkdir -p "$gen"
+          # A plugin may `#tryinclude <titan_build>` to show the release version and commit.
+          printf '%s\n' '#if defined _titan_build_included' ' #endinput' '#endif' '#define _titan_build_included' \
+            "#define TITAN_BUILD_VERSION \"$VERSION\"" "#define TITAN_BUILD_COMMIT \"$GITHUB_SHA\"" > "$gen/titan_build.inc"
+          inc=(-i"$SM_INCLUDE" -i"$gen")
+          [[ -z $INCLUDES && -d $SCRIPTING/include ]] && INCLUDES=$SCRIPTING/include
+          for d in $INCLUDES; do inc+=(-i"$GITHUB_WORKSPACE/$d"); done
+          cd "$SCRIPTING"
+          [[ -n $PLUGINS ]] || PLUGINS=$(ls -- *.sp)
+          failed=0
+          for p in $PLUGINS; do
+            name=$(basename "${p%.sp}")
+            echo "::group::$p"
+            "$SPCOMP" "$p" "${inc[@]}" -E -O2 -v0 -o"$DIST/addons/sourcemod/plugins/$name.smx" \
+              || { echo "::error file=$SCRIPTING/$p::$p does not compile (warnings are errors)"; failed=1; }
+            echo "::endgroup::"
+          done
+          exit "$failed"
+      - name: Build (repo command)
+        if: inputs.build != ''
+        env:
+          BUILD: ${{ inputs.build }}
+        run: bash -euo pipefail -c "$BUILD"
+      - name: Configs, translations, gamedata, cfg
+        env:
+          COPY: ${{ inputs.copy }}
+        run: |
+          for pair in $COPY; do
+            src=${pair%%:*} dst=${pair#*:}
+            [[ -d $src && $dst != *..* ]] || continue
+            mkdir -p "$DIST/$dst"
+            cp -R "$src/." "$DIST/$dst/"
+            echo "$src -> $dst"
+          done
+      - name: Package (repo command)
+        if: inputs.package != ''
+        env:
+          PACKAGE: ${{ inputs.package }}
+        run: bash -euo pipefail -c "$PACKAGE"
+      - name: Manifest, zip, notes
+        env:
+          ZIP: ${{ inputs.zip }}
+          PREFIX: ${{ inputs.tag-prefix }}
+        run: |
+          [[ -n $ZIP ]] || ZIP=$(basename "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]').zip
+          python3 - "$DIST" "$EXTRA" "$RUNNER_TEMP/out" "$ZIP" <<'EOF'
+          import hashlib, json, os, re, shutil, sys, zipfile
+          dist, extra, out, zip_name = sys.argv[1:]
+          safe = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+          files, extras, seen = [], [], {"manifest.json", "manifest.sigstore.json", "notes.md", zip_name}
+          def digest(path):
+              data = open(path, "rb").read()
+              return {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+          def asset(name, source):
+              if not safe.match(name) or name in seen:
+                  sys.exit(f"::error::release file name {name!r} is not usable or not unique")
+              seen.add(name)
+              shutil.copyfile(source, os.path.join(out, name))
+          if not safe.match(zip_name):
+              sys.exit(f"::error::bad zip name {zip_name!r}")
+          with zipfile.ZipFile(os.path.join(out, zip_name), "w", zipfile.ZIP_DEFLATED) as z:
+              for root, dirs, names in os.walk(dist):
+                  dirs.sort()
+                  for name in sorted(names):
+                      full = os.path.join(root, name)
+                      if os.path.islink(full):
+                          sys.exit(f"::error::{full} is a link")
+                      path = os.path.relpath(full, dist).replace(os.sep, "/")
+                      z.write(full, path)
+                      item = {"path": path, **digest(full)}
+                      if path.startswith("addons/sourcemod/plugins/") and name.endswith(".smx"):
+                          asset(name, full)
+                          item["asset"] = name
+                      files.append(item)
+          if not any("asset" in f for f in files):
+              sys.exit("::error::no .smx in addons/sourcemod/plugins")
+          for name in sorted(os.listdir(extra)):
+              asset(name, os.path.join(extra, name))
+              extras.append({"asset": name, **digest(os.path.join(extra, name))})
+          e = os.environ
+          manifest = {"schema": 1, "repo": e["GITHUB_REPOSITORY"], "tag": e["TAG"], "version": e["VERSION"],
+                      "commit": e["GITHUB_SHA"], "sourcemod": e.get("SM_VERSION", ""),
+                      "zip": {"asset": zip_name, **digest(os.path.join(out, zip_name))}, "extras": extras, "files": files}
+          with open(os.path.join(out, "manifest.json"), "w") as f:
+              json.dump(manifest, f, indent=1)
+              f.write("\n")
+          for item in files:
+              print(f"{item['path']}  {item['size']}  {item['sha256']}")
+          EOF
+          prev=$(git tag --list "${PREFIX}[0-9]*" --sort=-v:refname --merged HEAD | head -n 1)
+          {
+            echo "Built from $GITHUB_SHA with SourceMod $SM_VERSION (warnings are errors)."
+            echo "Unzip \`$ZIP\` into the server's \`tf\` folder, or let plugin-pull.py replace the \`.smx\` files."
+            echo
+            echo "## Changes${prev:+ since $prev}"
+            git log --no-merges --format='- %s (%h)' "${prev:+$prev..}HEAD" | head -n 100
+          } > "$RUNNER_TEMP/out/notes.md"
+          ls -l "$RUNNER_TEMP/out"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/out
+          if-no-files-found: error
+          retention-days: 7
+
+  attest:
+    needs: build
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+      && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      && github.repository_owner == 'titantf' && github.event.repository.visibility == 'public' && !github.event.repository.fork
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/out
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        id: attest
+        with:
+          subject-path: ${{ runner.temp }}/out/manifest.json
+      - name: Check it the way the servers do
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/attestation"
+          cp "$BUNDLE" "$RUNNER_TEMP/attestation/manifest.sigstore.json"
+          gh attestation verify "$RUNNER_TEMP/out/manifest.json" --bundle "$RUNNER_TEMP/attestation/manifest.sigstore.json" \
+            --repo "$GITHUB_REPOSITORY" --source-ref "$GITHUB_REF" --deny-self-hosted-runners \
+            --signer-workflow titantf/.github/.github/workflows/sourcemod-plugin.yml
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: attestation
+          path: ${{ runner.temp }}/attestation/manifest.sigstore.json
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [build, attest]
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+      && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      && github.repository_owner == 'titantf' && github.event.repository.visibility == 'public' && !github.event.repository.fork
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency:
+      group: sourcemod-plugin-release-${{ github.repository }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.build.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/out
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: attestation
+          path: ${{ runner.temp }}/out
+      - name: Release
+        id: release
+        env:
+          LATEST: ${{ inputs.latest }}
+        run: |
+          cd "$RUNNER_TEMP/out"
+          [[ -s manifest.sigstore.json ]] || { echo "::error::no attestation"; exit 1; }
+          draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2> /dev/null || true)
+          if [[ $draft == false ]]; then
+            echo "::notice::$TAG is already released (a re-run): not published again, stable channel not moved. To move it: promote=$TAG"
+            exit 0
+          elif [[ $draft == true ]]; then
+            gh release delete "$TAG" --yes # an earlier attempt stopped before it was complete
+          fi
+          files=()
+          for f in *; do [[ $f == notes.md ]] || files+=("$f"); done
+          # Draft first: the release (and its tag) appears only with every file in place.
+          gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "$TAG" --notes-file notes.md -- "${files[@]}"
+          gh release edit "$TAG" --draft=false --latest="$LATEST"
+          echo "created=true" >> "$GITHUB_OUTPUT"
+      - name: Stable channel
+        if: steps.release.outputs.created == 'true' && vars.PLUGINS_STABLE_HOLD != 'true'
+        run: |
+          cd "$RUNNER_TEMP/out"
+          [[ $(jq -r .tag manifest.json) == "$TAG" ]] || { echo "::error::manifest.json is not $TAG"; exit 1; }
+          if gh release view "$STABLE_TAG" > /dev/null 2>&1; then
+            # An older run that finishes (or is re-run) after a newer one must not move servers back.
+            gh release download "$STABLE_TAG" --pattern manifest.json --dir "$RUNNER_TEMP/stable"
+            new=$(jq -r .version manifest.json) now=$(jq -r .version "$RUNNER_TEMP/stable/manifest.json")
+            if [[ $(printf '%s\n' "$new" "$now" | sort -V | tail -n 1) != "$new" ]]; then
+              echo "::notice::the stable channel has $now, newer than $new: not moved. To move it: promote=$TAG"
+              exit 0
+            fi
+            gh release upload "$STABLE_TAG" --clobber -- manifest.json
+          else
+            gh release create "$STABLE_TAG" --prerelease --latest=false --target "$GITHUB_SHA" --title "Stable channel" \
+              --notes "manifest.json here names the release that servers on the stable channel install." -- manifest.json
+          fi
+          echo "::notice::stable channel -> $TAG"
+
+  promote:
+    if: >-
+      inputs.promote != '' && github.event_name == 'workflow_dispatch'
+      && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      && github.repository_owner == 'titantf' && github.event.repository.visibility == 'public' && !github.event.repository.fork
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: sourcemod-plugin-release-${{ github.repository }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.promote }}
+    steps:
+      - name: Stable channel
+        run: |
+          [[ $TAG =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && $TAG != "$STABLE_TAG" ]] || { echo "::error::bad tag '$TAG'"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/promote" && cd "$RUNNER_TEMP/promote"
+          gh release download "$TAG" --pattern manifest.json --pattern manifest.sigstore.json
+          [[ -s manifest.sigstore.json ]] || { echo "::error::$TAG has no attestation, servers would refuse it"; exit 1; }
+          [[ $(jq -r '.schema == 1 and .tag == env.TAG' manifest.json) == true ]] \
+            || { echo "::error::manifest.json of $TAG is not a schema 1 manifest for $TAG"; exit 1; }
+          if gh release view "$STABLE_TAG" > /dev/null 2>&1; then
+            gh release upload "$STABLE_TAG" --clobber -- manifest.json
+          else
+            gh release create "$STABLE_TAG" --prerelease --latest=false --target "$GITHUB_SHA" --title "Stable channel" \
+              --notes "manifest.json here names the release that servers on the stable channel install." -- manifest.json
+          fi
+          echo "::notice::stable channel -> $TAG"
