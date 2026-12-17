@@ -20,7 +20,7 @@ Custom Team Fortress 2 community servers, played by over 430K players from more 
 |---|---|
 | [titan](https://github.com/titantf/titan) | The titan.tf site, apps and game plugins |
 | [titan-desktop](https://github.com/titantf/titan-desktop) | Titan Desktop releases. Get it from [titan.tf/downloads](https://titan.tf/downloads) |
-| [mysthud2](https://github.com/titantf/mysthud2) | MystHUD, a clean white rayshud edit. [mysthud2.titan.tf](https://mysthud2.titan.tf) |
+| [mysthud](https://github.com/titantf/mysthud) | MystHUD, a clean white rayshud edit. [mysthud.titan.tf](https://mysthud.titan.tf) |
 | [Weapon-Multipliers](https://github.com/titantf/Weapon-Multipliers) | x100, x1000 and x-1 weapon modes as SourceMod plugins |
 | [Machine-Attacks-Subtitles](https://github.com/titantf/Machine-Attacks-Subtitles) | Community fix for the Machine Attacks subtitles |
 | [Docs](https://github.com/titantf/Docs) | Server docs at [titan.tf/docs](https://titan.tf/docs) |
